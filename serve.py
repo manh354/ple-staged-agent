@@ -244,6 +244,36 @@ async def gate(session, deliverables, names):
   return problems
 
 
+async def inventory(session, deliverables, names):
+  """Lists the deliverables on disk with their sizes, for the final message.
+
+  Args:
+    session: Active taskbridge.Session.
+    deliverables: Absolute deliverable paths.
+    names: Deliverable file names the task fixes.
+
+  Returns:
+    One line per deliverable found, or an empty string.
+  """
+  parts = []
+  if deliverables:
+    parts.append('for f in ' + " ".join("'" + path + "'" for path in deliverables) + '; do [ -s "$f" ] && echo "$(stat -c %s "$f") bytes  $f"; done')
+  for name in names:
+    parts.append(
+        'find ' + " ".join(SEARCH_ROOTS) + ' -type f -name "' + name + '" -size +0'
+        ' 2>/dev/null | head -1 | while read -r hit; do echo "$(stat -c %s "$hit")'
+        ' bytes  $hit"; done'
+    )
+  if not parts:
+    return ""
+  try:
+    result = await session.exec("; ".join(parts), timeout_sec=90)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return ""
+  lines = [line.strip() for line in (result.get("output") or "").splitlines() if line.strip()]
+  return "\n".join("- " + line for line in lines[:40])
+
+
 async def solve(session):
   """Runs the recon, plan, build, verify, repair pipeline for one task.
 
@@ -362,9 +392,12 @@ async def solve(session):
 
   # ---- DETERMINISTIC GATE ----------------------------------------------
   missing = await gate(session, deliverables, names)
+  if missing:
+    await session.log(
+        "gate: " + "; ".join(path + " " + problem for path, problem in missing)
+    )
   if missing and room(harness.WRAP_UP_SEC, 60):
     note = "\n".join("- " + path + " is " + problem for path, problem in missing)
-    await session.log("gate: " + note)
     work.append({
         "role": "user",
         "content": (
@@ -377,11 +410,25 @@ async def solve(session):
         work, engine.tools(), harness.WRAP_UP_SEC, final=True
     ) or summary
 
+  # ---- FINAL MESSAGE ----------------------------------------------------
+  # The judge reads final_message alongside the files, and a model that ends on
+  # a bare verdict ("PASS") leaves it useless. Keep a substantial answer and
+  # append a deterministic inventory of what is actually on disk.
+  listing = await inventory(session, deliverables, names)
+  text = (summary or session.final_message or "").strip()
+  if len(text) < 200 or text.strip("*_. ").upper() in ("PASS", "DONE", "OK"):
+    text = "Deliverables produced for this task:"
+  final = text + "\n\n## Files delivered\n" + (listing or "- none found")
+  if missing:
+    final += "\n\n## Not produced\n" + "\n".join(
+        "- " + path + " (" + problem + ")" for path, problem in missing
+    )
+
   await session.log(
       "done: calls=" + str(engine.calls) + " tools=" + str(engine.tool_calls)
       + " in=" + str(engine.input_tokens) + " out=" + str(engine.output_tokens)
   )
-  return summary or session.final_message
+  return final
 
 
 if __name__ == "__main__":

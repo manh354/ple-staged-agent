@@ -353,17 +353,25 @@ class Engine:
     return clip(text)
 
   # --------------------------------------------------------------- tools ----
-  async def run_tool(self, fn):
+  async def run_tool(self, fn, allowed=None):
     """Executes one tool call and returns its output text.
 
     Args:
       fn: The function-call dictionary from the model (name and arguments).
+      allowed: Names this role may call. A call outside the list is refused with
+        an error string instead of being executed, so a read-only role such as
+        the verifier cannot change a deliverable by mistake.
 
     Returns:
       Output text for the model. Failures come back as strings starting with
       "error:", never as exceptions, so a bad call cannot end the task.
     """
     name = fn["name"]
+    if allowed is not None and name not in allowed:
+      return (
+          f"error: the tool {name} is not available to you in this step; you may"
+          f" use {sorted(allowed)}"
+      )
     try:
       args = json.loads(fn["arguments"] or "{}")
       if not isinstance(args, dict):
@@ -578,11 +586,12 @@ class Engine:
         continue
       nudges, head = 0, ""
       messages.append(turn)
+      allowed = {spec["function"]["name"] for spec in tools}
       for call in turn["tool_calls"]:
         await self.session.log(
             f"{call['function']['name']} {call['function']['arguments'][:160]}"
         )
-        content = await self.run_tool(call["function"])
+        content = await self.run_tool(call["function"], allowed)
         messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": content}
         )
