@@ -1,49 +1,56 @@
-# plan-verify: planner, worker, and verifier on Claude Opus 5.5
+# ple-staged-agent
 
-Builds on [`minimal`](../minimal/) by running the same agent loop across three
-distinct roles (planner, worker, and verifier) in separate conversations using
-`google-cloud/claude-opus-5-5`. Run `diff -u ../minimal/serve.py serve.py` to
-see the exact changes from `minimal`.
+An agent harness for [Physical-Engineering's Last Exam](https://ple-bench.com),
+submitted to the [Kaggle harness competition](https://www.kaggle.com/competitions/physical-engineerings-last-exam).
 
-## How it works
+The harness is a WebSocket server (serve.py) that drives one Google-sponsored
+model through a PLE task. It runs four stages in four separate conversations:
 
-`agent()` wraps `minimal`'s tool-calling loop (including backoff retries and
-context-overflow trimming) as a reusable function that takes a message history,
-a tool list, and a step deadline. `solve()` calls it across three stages:
+| Stage | Conversation | Tools | Purpose |
+|---|---|---|---|
+| RECON | none | none | fixed shell probe: file inventory, installed libraries, binaries, MCP servers, and the deliverable paths parsed out of the instruction |
+| PLAN | planner | bash, read_file | read the project, write a per-deliverable plan with method, code clauses, and a check |
+| BUILD | builder | bash, read, write, edit, append, MCP | produce each deliverable at its exact path and format, earliest valid version first |
+| VERIFY / REPAIR | verifier, then builder | bash, read_file | reopen every deliverable, recompute the headline numbers, feed numbered gaps back to the builder |
 
-1. The planner (`bash`, `read_file`) explores the project files and writes a
-   structured plan covering each required deliverable, its path and format, the
-   engineering method, and how to verify the result.
-2. The worker (`bash`, `read_file`, `write_file`) takes the task instruction and the planner's plan, produces the deliverables, and writes the summary used as `final_message`.
-3. The verifier (`bash`, `read_file`) starts a fresh conversation containing
-   only the task instruction, the plan, and the worker's summary (without the
-   worker's intermediate reasoning). It inspects the generated deliverables and
-   replies either `PASS` or a numbered list of issues. Any issues are fed back
-   into the worker's conversation for a fix round (up to two verify-and-fix
-   rounds total).
+A deterministic gate then checks that every deliverable path exists and is not
+empty before the summary is sent. A missing or wrong-format deliverable scores
+zero for that task, so the gate does not rely on the model's opinion of its own
+work.
 
-### Time budget allocation
-
-| Step | Wraps up when |
-|---|---|
-| Planner | 10% of total task time is used (`PLAN_SHARE`) |
-| Worker | 25% of total task time remains (`CHECK_SHARE`) |
-| Verifier | 12.5% of total task time remains |
-| Fix round | 4 minutes remain (`WRAP_UP_SEC`) |
-
-A verification or fix step only starts if at least 2 minutes remain before its
-wrap-up deadline (`MIN_STEP_SEC`); otherwise it is skipped so the harness
-doesn't start a toolless turn. Each step's final wrap-up call gets up to 4
-minutes (`WRAP_UP_SEC`). Like `minimal`, this starter does not call task MCP
-servers, so `kit check` prints a warning at the `mcp` stage.
+## Layout
 
 | File | Purpose |
 |---|---|
-| `serve.py` | Multi-role loop, time budgeting, and role prompts |
-| `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
-| `submission.yaml` | Model declaration, build command, and server startup command |
+| serve.py | stage sequence, prompts, deliverable parsing, deterministic gate |
+| harness.py | engine: model client, retries, context recovery, tools, MCP bridge, token accounting |
+| taskbridge.py | the competition serve protocol (WebSocket, per-task session, cancellation) |
+| submission.yaml | model, install, and serve commands |
+| requirements.txt | pinned dependencies |
+| artifacts/ | dev-set outputs and manifest.json written by eval/run.py |
 
-## Customizing
+## Parameters
 
-You can switch `model_api` in `submission.yaml` to any model in [`docs/models.md`](../../docs/models.md). The code reads `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL_NAME`, and `MAX_OUTPUT_TOKENS` (default `32000`, configurable under `env:`). Role prompts (`PLANNER`, `WORKER`, `VERIFIER`) and time-share constants live at the top of `serve.py`.
+| Variable | Default | Meaning |
+|---|---|---|
+| REASONING_EFFORT | model default (max for Claude, high otherwise) | reasoning level per call |
+| MAX_OUTPUT_TOKENS | 32000 | output cap per call |
+| PLE_ROUNDS | 2 | verify-and-repair rounds |
+| PLE_NO_PLAN | unset | 1 skips the planner (ablation) |
+| PLE_NO_VERIFY | unset | 1 skips verify and repair (ablation) |
+| PLE_NO_PROBE | unset | 1 skips the environment probe (ablation) |
+
+## Reproducing the dev score
+
+The kit needs a Linux Docker daemon, uv, and Harbor:
+
+    uv tool install harbor==0.20.0 --with websockets
+    uv run python -m kit check ../ple-staged-agent
+    uv run python eval/run.py ../ple-staged-agent --env-file local.env
+
+local.env holds MODEL_PROXY_URL and MODEL_PROXY_KEY (or a personal model's key)
+and stays outside this repository.
+
+## License
+
+Apache 2.0. See LICENSE.

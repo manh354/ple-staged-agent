@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 The PLE Harness Authors
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -11,506 +11,306 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""A staged engineering harness: recon, plan, build, verify, repair.
 
-"""Plan-work-verify harness running three specialized agent roles per task.
+The pipeline is deterministic where it can be, so model turns are spent on
+engineering judgement rather than on discovery:
 
-1. The planner inspects the task's files and writes a plan describing each
-   deliverable, its path and format, and how to verify it.
-2. The worker executes the task using the plan; its answer becomes the final
-   message.
-3. The verifier starts with a fresh conversation containing only the task, the
-   plan, and the worker's summary. It inspects the deliverables and replies
-   `PASS` or lists specific gaps, which are sent back to the worker for up to
-   `MAX_FIX_ROUNDS` rounds while sufficient time remains.
+1. RECON runs a fixed shell probe (files, formats, installed libraries, MCP
+   servers) and parses the deliverable paths out of the instruction. No model
+   call is needed, so the first prompt already contains the environment.
+2. PLAN reads the project and writes an engineering plan with one line per
+   deliverable: path, format, required content, method, and check.
+3. BUILD executes it. It must leave a valid file at every deliverable path
+   early, then keep improving it, so a timeout still scores above zero.
+4. VERIFY opens each deliverable in a fresh conversation and lists gaps.
+5. REPAIR feeds the gaps back to the builder, then a deterministic gate checks
+   every deliverable path exists and is non-empty before the summary is sent.
 
-The planner and verifier receive only `bash` and `read_file` and are instructed
-not to modify any files.
+Every stage is a separate conversation, so reasoning never accumulates in one
+context window. PLE_NO_PLAN, PLE_NO_VERIFY, PLE_ROUNDS and PLE_NO_PROBE ablate
+the stages for controlled experiments.
 """
 
-import asyncio
 import json
 import os
 import re
 
-import openai
+import harness
 import taskbridge
 
-MODEL = os.environ["MODEL_NAME"]
-# The model's highest reasoning level: max for Claude, GLM, GPT-6 and
-# DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
-# overrides it.
-MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
-EFFORT = os.environ.get("REASONING_EFFORT") or (
-    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
+PLANNER = """You are a senior engineer planning work for another engineer who will carry it out in a Linux container \
+with no internet access. The engineer has bash, read_file, write_file, edit_file and append_file, plus any task MCP \
+servers. bash starts in {workdir}.
+
+The task, the deliverable paths already extracted from it, and a probe of the environment are below. Read the source \
+files you need with your tools, but do not create or change any file.
+
+Reply with a plan, not prose: for each deliverable, its exact path and format, what it must contain (every section, \
+table, column or field the task names), which source files supply each number, the engineering method and code \
+clauses to apply, and the check that proves it is right. Then list the units, code references, and constants that are \
+easy to get wrong here. Order the work so the highest-scoring deliverable is finished first."""
+
+BUILDER = """You are an expert engineer completing a task in a Linux container with no internet access. Your tools act \
+inside it, and bash starts in {workdir}. A plan is provided; follow it, and correct it where the files show it is \
+wrong.
+
+Rules that decide your score:
+- Write each deliverable to the EXACT path and format the task requires. A deliverable at the wrong path or in the \
+wrong format scores zero for that item.
+- Create a valid first version of every deliverable early, then improve it. Never leave a deliverable missing while \
+you perfect another.
+- Compute with code, not by hand. Run the calculation in bash and print intermediate values.
+- When the task serves applications over MCP (documents, spreadsheets, email, CAD), the actions taken inside those \
+applications are graded: record the documents, send the emails, open the work packages the task asks for.
+- Reopen every deliverable with the right library to confirm it parses and holds the values you wrote.
+
+When the work is complete, reply without calling a tool: a short summary of each deliverable, its path, and the key \
+results, numbers and conclusions a reviewer should check."""
+
+VERIFIER = """You are a reviewing engineer auditing another engineer's deliverables in a Linux container. You get the \
+task, the deliverables extracted from it, the plan, and the engineer's summary. bash starts in {workdir}.
+
+Open every deliverable with your tools and check it against the task itself:
+- Does the file exist at the exact path, in the exact format, and does it open with the right library?
+- Does it contain every section, table, column, field, or drawing the task asks for?
+- Recompute at least the headline numbers independently from the source files.
+- For application tasks, check that the records the task asks for were actually created in the application.
+
+Do not create or change any file. Reply with the single word PASS if everything holds. Otherwise reply with a \
+numbered list of concrete gaps, each naming the file, the missing or wrong content, and the fix."""
+
+# Files whose existence and shape the deterministic gate checks.
+DELIVERABLE = re.compile(
+    r"(?<![\w./-])/[A-Za-z0-9_][A-Za-z0-9_./-]{2,200}"
+    r"\.(?:zip|xlsx|docx|pptx|pdf|ifc|dxf|csv|json|md|txt|py|html|xml|ya?ml)\b"
 )
-# a fix round wraps up this long before the time limit, and a wrap-up call may
-# take as long
-WRAP_UP_SEC = 240
-WRAP_UP = {
-    "role": "user",
-    "content": "Time is up for this step. Stop and reply with your answer.",
-}
-RESULT_CHARS = 20_000  # a longer tool result loses its middle
-# Seconds between retries once the SDK's own quick retries are exhausted.
-RETRY_WAITS = (5, 15, 30, 60, 120)
-# How endpoints word a 400 saying the conversation no longer fits the context
-# window: Claude, OpenAI and vLLM, Gemini, xAI.
-CONTEXT_FULL = re.compile(
-    r"context.?(length|window)|prompt is too long|maximum prompt length"
-    r"|exceed[^.]{0,40}(token|context)",
-    re.I,
-)
-CUT_KEEP = 1000  # characters a tool result keeps once the context is full
-# times in a row an empty or cut-off reply gets a "continue" before the run
-# stops
-MAX_NUDGES = 3
-# lower it for a small context window
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
-# Claude caches a prompt prefix only when marked with cache_control. Each call
-# marks the system prompt and the latest message (using 2 of Claude's 4 cache
-# breakpoints) so each turn reads the prior conversation from cache. Other
-# providers cache automatically without markers.
-CACHE_MARK = "claude" in MODEL.lower()
-# the planner wraps up once it has used this share of the task's time
-PLAN_SHARE = 0.1
-# the worker wraps up when this share is left, to keep time for checking and
-# fixing
-CHECK_SHARE = 0.25
-# a check or a fix round starts only with this long to work before its own
-# wrap-up
-MIN_STEP_SEC = 120
-MAX_FIX_ROUNDS = 2
 
-# The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
-# The SDK handles quick retries; recover() handles longer backoffs. Because
-# calls are non-streaming, a max-effort response can take over 15 minutes
-# before any bytes arrive, so the timeout matches the egress proxy's 30-minute
-# idle limit.
-client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
-
-PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet \
-access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. \
-Then reply with the plan: each deliverable with its exact path and format, what it must contain, the data and method \
-to use, and how to check it."""
-
-WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
-act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
-show it is wrong. Compute with code, not by hand. Write each deliverable exactly where and in the format the task \
-asks, then open it again to check it. When you are done, reply without calling a tool: a short summary of each \
-deliverable, where it is, and the key results."""
-
-VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the \
-engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check \
-it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed. Do not \
-create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply \
-with a numbered list of the gaps, each specific enough to fix."""
+# Environment probe: no model call, so the first prompt already knows the box.
+PROBE = r"""
+cd {workdir} 2>/dev/null || cd /
+echo "== pwd =="; pwd
+echo "== top level =="; ls -la
+echo "== files by extension (maxdepth 4) =="
+find . -maxdepth 4 -type f 2>/dev/null | sed 's/.*\.//' | sort | uniq -c | sort -rn | head -15
+echo "== file inventory (maxdepth 3) =="
+find . -maxdepth 3 -type f -printf '%10s %p\n' 2>/dev/null | sort -k2 | head -120
+echo "== total files =="; find . -type f 2>/dev/null | wc -l
+echo "== python =="; python3 -V 2>&1
+python3 - <<'PY' 2>&1
+import importlib.util
+mods = ["openpyxl","pandas","numpy","scipy","docx","pptx","fitz","pypdf","PyPDF2","pdfplumber",
+        "ifcopenshell","ezdxf","reportlab","xlsxwriter","shapely","matplotlib","PIL","sympy",
+        "dateutil","bs4","lxml","striprtf","cadquery","trimesh","pint","CoolProp"]
+ok = [m for m in mods if importlib.util.find_spec(m)]
+print("available:", " ".join(ok))
+print("missing:  ", " ".join(m for m in mods if m not in ok))
+PY
+echo "== binaries =="
+for b in soffice libreoffice pdftotext pdfinfo qpdf convert mutool 7z zip unzip jq sqlite3 node; do
+  command -v 2>/dev/null >/dev/null && true; command -v "$b" >/dev/null 2>&1 && printf '%s ' "$b"
+done; echo
+echo "== task dirs =="
+for d in /app /app/files /app/output /filesystem /filesystem/output /app/tools /app/tools/.apps_data /mnt/data /data; do
+  if [ -d "$d" ]; then echo "$d: $(ls -A "$d" 2>/dev/null | head -5 | tr '\n' ' ')"; fi
+done
+"""
 
 
-def tool(name, description, **params):
-  """Builds an OpenAI function-tool definition dictionary.
+def parse_deliverables(instruction):
+  """Extracts likely deliverable paths from the task instruction.
 
   Args:
-    name: Tool function name.
-    description: Human-readable tool description.
-    **params: Parameter names mapped to their JSON Schema type strings.
+    instruction: The verbatim task text.
 
   Returns:
-    An OpenAI function-tool specification dictionary.
+    A sorted list of unique absolute paths named in the instruction.
   """
-  return {
-      "type": "function",
-      "function": {
-          "name": name,
-          "description": description,
-          "parameters": {
-              "type": "object",
-              "properties": {k: {"type": v} for k, v in params.items()},
-              "required": list(params),
-          },
-      },
-  }
+  found = []
+  for match in DELIVERABLE.finditer(instruction):
+    path = match.group(0).rstrip(".,;:)")
+    if path not in found:
+      found.append(path)
+  return found
 
 
-TOOLS = [
-    tool(
-        "bash",
-        "Run a bash command (120 s limit) and return its exit code and output.",
-        command="string",
-    ),
-    tool("read_file", "Read a text file.", path="string"),
-    tool(
-        "write_file",
-        "Create or overwrite a file; parent folders are created.",
-        path="string",
-        content="string",
-    ),
-]
-READ_ONLY = TOOLS[:2]
-
-
-def clip(text):
-  """Truncates `text` in the middle if it exceeds `RESULT_CHARS` characters.
+async def recon(engine, session):
+  """Probes the task container and returns a compact environment digest.
 
   Args:
-    text: Tool output string to clip.
+    engine: The task engine.
+    session: Active taskbridge.Session.
 
   Returns:
-    The original string if within `RESULT_CHARS`, or a middle-truncated string.
+    The probe output, clipped to keep the first prompt small.
   """
-  if len(text) <= RESULT_CHARS:
-    return text
-  half = RESULT_CHARS // 2
-  return (
-      f"{text[:half]}\n[... {len(text) - RESULT_CHARS} characters cut"
-      f" ...]\n{text[-half:]}"
+  if os.environ.get("PLE_NO_PROBE") == "1":
+    return "(probe disabled)"
+  result = await session.exec(PROBE.format(workdir=session.workdir), timeout_sec=180)
+  digest = result.get("output") or ""
+  await session.log(f"recon: {len(digest)} bytes of environment output")
+  return harness.clip(digest)
+
+
+async def gate(session, deliverables):
+  """Checks each deliverable exists and is not empty.
+
+  Args:
+    session: Active taskbridge.Session.
+    deliverables: Paths parsed from the instruction.
+
+  Returns:
+    A list of (path, problem) pairs; empty when every path is present.
+  """
+  if not deliverables:
+    return []
+  quoted = " ".join("'" + p + "'" for p in deliverables)
+  script = (
+      'for f in ' + quoted + '; do if [ ! -e "$f" ]; then echo "MISSING $f";'
+      ' elif [ ! -s "$f" ]; then echo "EMPTY $f";'
+      ' else echo "OK $(stat -c %s "$f") $f"; fi; done'
   )
-
-
-def marked(messages):
-  """Returns the messages a model call sends.
-
-  For Claude, this is a copy whose system prompt and newest message carry
-  `cache_control`. The stored conversation stays as it is, so each turn marks
-  its own newest message.
-
-  Args:
-    messages: The conversation so far, in OpenAI chat format.
-
-  Returns:
-    `messages` itself for other models, or the marked copy for Claude.
-  """
-  if not CACHE_MARK:
-    return messages
-  out = list(messages)
-  for i in {0, len(out) - 1}:
-    m, content = out[i], out[i].get("content")
-    if isinstance(content, str) and content:
-      out[i] = {
-          **m,
-          "content": [{
-              "type": "text",
-              "text": content,
-              "cache_control": {"type": "ephemeral"},
-          }],
-      }
-    else:
-      out[i] = {**m, "cache_control": {"type": "ephemeral"}}
-  return out
-
-
-async def run_tool(session, fn):
-  """Executes a single tool call in the task container and returns its output.
-
-  Rewrites `fn["arguments"]` as canonical JSON (or `"{}"` if invalid) so the
-  conversation history remains valid for strict endpoints. Any tool failure is
-  returned as an error string for the model.
-
-  Args:
-    session: Active `taskbridge.Session` connected to the task container.
-    fn: Function-call dictionary containing `name` and `arguments`.
-
-  Returns:
-    The clipped tool output or error string to send back to the model.
-  """
-  name = fn["name"]
-  try:
-    args = json.loads(fn["arguments"] or "{}")
-    if not isinstance(args, dict):
-      raise TypeError("not a JSON object")
-    fn["arguments"] = json.dumps(args, allow_nan=False)
-  except (TypeError, ValueError) as exc:
-    fn["arguments"] = "{}"
-    return (
-        f"error: the arguments are not a JSON object ({exc}); send the call"
-        " again"
-    )
-  try:
-    if name == "bash":
-      result = await session.exec(args["command"])
-      return clip(f"exit code {result['exit_code']}\n{result['output']}")
-    if name == "read_file":
-      return clip(
-          (await session.read_file(args["path"])).decode("utf-8", "replace")
-      )
-    if name == "write_file":
-      return (
-          f"wrote {await session.write_file(args['path'], args['content'])}"
-          f" bytes to {args['path']}"
-      )
-    return f"error: there is no tool named {name}"
-  # ValueError: content with an unpaired surrogate
-  except (taskbridge.TaskError, KeyError, ValueError) as exc:
-    return f"error: {type(exc).__name__}: {exc}"
-
-
-async def recover(session, messages, exc, waits, until):
-  """Handles a failed model call and returns whether to retry.
-
-  On a 400 context-overflow error, shortens the oldest tool results. On a rate
-  limit, server error, or connection drop, sleeps for the next interval in
-  `RETRY_WAITS` (capped at the step's wrap-up deadline). Errors are logged
-  rather than added to the conversation.
-
-  Args:
-    session: Active `taskbridge.Session` for the task.
-    messages: The conversation, shortened in place when the context is full.
-    exc: The `openai.APIError` the call raised.
-    waits: Iterator over the remaining intervals in `RETRY_WAITS`.
-    until: Seconds before the time limit at which the step wraps up.
-
-  Returns:
-    `True` to retry the call, `False` to re-raise.
-  """
-  status = getattr(exc, "status_code", None)  # None: no HTTP answer
-  if status == 400 and CONTEXT_FULL.search(str(exc)):
-    return await shorten(session, messages)
-  wait = next(waits, None)
-  if wait is None or not (
-      status is None or status in (408, 409, 429) or status >= 500
-  ):
-    return False
-  left = session.time_left()
-  if left is not None and left > until:
-    wait = min(wait, left - until)
-  await session.log(
-      f"model call failed ({str(exc)[:200]}); again in {wait:.0f} s"
-  )
-  await asyncio.sleep(wait)
-  return True
-
-
-async def shorten(session, messages):
-  """Truncates the older half of long tool results to `CUT_KEEP` characters.
-
-  Repeated calls truncate progressively newer results. Claude's thinking blocks
-  are kept intact because each block's signature is self-contained and Claude
-  rejects tool loops if the latest assistant turn loses its thinking block.
-
-  Args:
-    session: Active `taskbridge.Session` for the task.
-    messages: The conversation, modified in place.
-
-  Returns:
-    Whether any tool result was truncated.
-  """
-  long = [
-      n
-      for n, m in enumerate(messages)
-      if m["role"] == "tool" and len(m["content"]) > 2 * CUT_KEEP
-  ]
-  if not long:
-    return False
-  cut = long[: max(1, len(long) // 2)]
-  for n in cut:
-    messages[n]["content"] = (
-        messages[n]["content"][:CUT_KEEP]
-        + "\n[... cut to save context; run the tool again if needed]"
-    )
-  await session.log(f"context full: cut {len(cut)} old tool results")
-  return True
-
-
-def conversation(system, session, prompt):
-  """Creates the initial `[system, user]` message list for a role.
-
-  Args:
-    system: System prompt template containing `{workdir}`.
-    session: Active `taskbridge.Session` providing `workdir`.
-    prompt: Initial user message content.
-
-  Returns:
-    A two-element list of OpenAI chat message dictionaries.
-  """
-  return [
-      {"role": "system", "content": system.format(workdir=session.workdir)},
-      {"role": "user", "content": prompt},
-  ]
-
-
-async def agent(session, messages, tools, until, final=False):
-  """Runs the tool-calling loop on `messages` until the model answers.
-
-  Prompts the model to wrap up immediately once fewer than `until` seconds
-  remain on the task clock. When `final` is `True`, updates
-  `session.final_message` with each non-empty response.
-
-  Args:
-    session: Active `taskbridge.Session` for the task.
-    messages: Mutable conversation history list.
-    tools: List of OpenAI tool definitions available to this role.
-    until: Remaining task time threshold (in seconds) at which this step wraps
-      up.
-    final: Whether to record responses in `session.final_message`.
-
-  Returns:
-    The final text response produced by this agent step.
-  """
-  # head: the start of an answer cut off at the output limit
-  nudges, head, waits = 0, "", iter(RETRY_WAITS)
-  while True:
-    left = session.time_left()  # None when the task has no time limit
-    wrap_up = left is not None and left < until
-    if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
-      messages.append(dict(WRAP_UP))
-    # A call still running when the wrap-up starts is stopped. The wrap-up call
-    # itself gets at most WRAP_UP_SEC and stops at the time limit; if it takes
-    # longer, the step returns head, its answer so far.
-    if left is None:
-      timeout = None
-    elif wrap_up:
-      timeout = min(WRAP_UP_SEC, left)
-    else:
-      timeout = left - until
-    try:
-      reply = await asyncio.wait_for(
-          client.chat.completions.create(
-              model=MODEL,
-              messages=marked(messages),
-              tools=tools,
-              tool_choice="none" if wrap_up else "auto",
-              reasoning_effort=EFFORT,
-              max_completion_tokens=MAX_OUTPUT_TOKENS,
-          ),
-          timeout,
-      )
-    except asyncio.TimeoutError:
-      if wrap_up:
-        return head
-      continue
-    except openai.APIError as exc:
-      if await recover(session, messages, exc, waits, until):
-        continue
-      raise
-    waits = iter(RETRY_WAITS)
-    if reply.usage:
-      details = getattr(reply.usage, "prompt_tokens_details", None)
-      await session.usage(
-          MODEL,
-          reply.usage.prompt_tokens,
-          reply.usage.completion_tokens,
-          getattr(details, "cached_tokens", 0) or 0,
-      )
-    message, cut = (
-        reply.choices[0].message,
-        reply.choices[0].finish_reason == "length",
-    )
-    text = head + (message.content or "")
-    if final and text:
-      session.final_message = text
-    # sent back as returned: Gemini refuses a tool call without its thought
-    # signature
-    turn = message.model_dump(exclude_none=True)
-    if wrap_up or not message.tool_calls:
-      turn.pop("tool_calls", None)  # calls made at the wrap-up are not run
-      if message.content:
-        # a fix round, or the request to go on after a cut-off reply, continues
-        # from this answer
-        messages.append(turn)
-      if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
-        return text
-      nudges, head = nudges + 1, text
-      messages.append({
-          "role": "user",
-          "content": (
-              "Your reply was cut off; continue where it stopped."
-              if cut
-              else "Continue, and finish with your answer."
-          ),
-      })
-      continue
-    nudges, head = 0, ""
-    messages.append(turn)
-    for call in turn["tool_calls"]:
-      await session.log(
-          f"{call['function']['name']} {call['function']['arguments'][:200]}"
-      )
-      content = await run_tool(session, call["function"])
-      messages.append(
-          {"role": "tool", "tool_call_id": call["id"], "content": content}
-      )
-    if left is not None:
-      messages[-1]["content"] += (
-          f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
-          " step]"
-      )
+  result = await session.exec(script, timeout_sec=60)
+  problems = []
+  for line in (result.get("output") or "").splitlines():
+    parts = line.split(" ", 2)
+    if parts and parts[0] in ("MISSING", "EMPTY"):
+      problems.append((parts[-1], parts[0].lower()))
+  return problems
 
 
 async def solve(session):
-  """Executes the planner, worker, and verifier loop for `session`.
+  """Runs the recon, plan, build, verify, repair pipeline for one task.
 
   Args:
-    session: Active `taskbridge.Session` for the task.
+    session: Active taskbridge.Session for the task.
 
   Returns:
-    The final summary message from the worker.
+    The final summary sent as final_message.
   """
+  engine = harness.Engine(session)
   total = session.time_left()
 
   def until(share):
-    """Computes the remaining seconds when `share` of total task time is left.
+    """Converts a remaining-time share into a wrap-up threshold.
 
     Args:
-      share: Fraction of total task time remaining (`0.0` to `1.0`).
+      share: Fraction of the task's total time that should remain when the step
+        wraps up.
 
     Returns:
-      Remaining seconds threshold, or `0` if the task has no time limit.
+      The remaining-seconds threshold, or 0 when the task is untimed.
     """
     return 0 if total is None else total * share
 
-  def time_for(wrap_up):
-    """Checks whether at least `MIN_STEP_SEC` remains before `wrap_up`.
+  def room(wrap_up, need=120):
+    """Checks whether a step still has time to be worth starting.
 
     Args:
-      wrap_up: Remaining seconds threshold at which the next step wraps up.
+      wrap_up: The step's wrap-up threshold in remaining seconds.
+      need: Seconds the step needs to be worth starting.
 
     Returns:
-      `True` if there is no deadline or at least `MIN_STEP_SEC` before
-      `wrap_up`.
+      True when at least need seconds remain before wrap_up.
     """
     left = session.time_left()
-    return left is None or left - wrap_up >= MIN_STEP_SEC
+    return left is None or left - wrap_up >= need
 
-  task = session.instruction
-  plan = await agent(
-      session,
-      conversation(PLANNER, session, task),
-      READ_ONLY,
-      until(1 - PLAN_SHARE),
+  instruction = session.instruction
+  deliverables = parse_deliverables(instruction)
+  await session.log("deliverables: " + json.dumps(deliverables))
+  await engine.connect_mcp()
+  digest = await recon(engine, session)
+
+  named = "\n".join("- " + p for p in deliverables) or (
+      "- no path is named literally; infer each one from the task"
   )
-  await session.log(f"plan: {plan[:1000]}")
-  work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
-  summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True)
-  for _ in range(MAX_FIX_ROUNDS):
-    if not time_for(until(CHECK_SHARE / 2)):
+  servers = json.dumps([
+      {"name": s["name"], "tools": len(s["tools"])} for s in engine.mcp
+  ])
+  brief = (
+      "# Task\n" + instruction
+      + "\n\n# Deliverable paths extracted from the task\n" + named
+      + "\n\n# Environment probe (bash starts in " + session.workdir + ")\n"
+      + digest
+      + "\n\n# Task MCP servers\n" + servers + "\n"
+  )
+
+  # ---- PLAN -------------------------------------------------------------
+  plan = ""
+  if os.environ.get("PLE_NO_PLAN") != "1":
+    plan = await engine.step(
+        harness.conversation(PLANNER, session, brief),
+        engine.tools(read_only=True),
+        until(0.88),
+    )
+  await session.log("plan (" + str(len(plan)) + " chars): " + plan[:700])
+
+  # ---- BUILD -----------------------------------------------------------
+  verifying = os.environ.get("PLE_NO_VERIFY") != "1"
+  work = harness.conversation(
+      BUILDER,
+      session,
+      brief + ("\n\n# Plan from the planning engineer\n" + plan if plan else ""),
+  )
+  summary = await engine.step(
+      work, engine.tools(), until(0.22 if verifying else 0.03), final=True
+  )
+
+  # ---- VERIFY AND REPAIR -----------------------------------------------
+  rounds = int(os.environ.get("PLE_ROUNDS", "2")) if verifying else 0
+  for _ in range(rounds):
+    if not room(until(0.10)):
       break
     review = (
-        f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
-        f" summary\n{summary}"
+        "# Task\n" + instruction + "\n\n# Deliverable paths\n"
+        + "".join("- " + p + "\n" for p in deliverables)
+        + "\n# The plan\n" + plan
+        + "\n\n# The engineer's summary\n" + summary
     )
-    verdict = await agent(
-        session,
-        conversation(VERIFIER, session, review),
-        READ_ONLY,
-        until(CHECK_SHARE / 2),
+    verdict = await engine.step(
+        harness.conversation(VERIFIER, session, review),
+        engine.tools(read_only=True),
+        until(0.10),
     )
-    await session.log(f"verifier: {verdict[:1000]}")
-    # PASS alone in any letter case (Markdown emphasis and a full stop aside),
-    # or an empty reply, names no gaps
-    if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
-        WRAP_UP_SEC
-    ):
+    await session.log("verifier: " + verdict[:900])
+    if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
+      break
+    if not room(harness.WRAP_UP_SEC):
       break
     work.append({
         "role": "user",
         "content": (
-            "A reviewer checked your files and found these"
-            f" gaps:\n{verdict}\n\nFix them, then reply with your updated"
-            " summary."
+            "A reviewing engineer checked your deliverables against the task"
+            " and found these gaps:\n" + verdict + "\n\nFix them, then reply"
+            " with your updated summary."
         ),
     })
-    summary = (
-        await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
-    )
+    summary = await engine.step(
+        work, engine.tools(), until(0.06), final=True
+    ) or summary
+
+  # ---- DETERMINISTIC GATE ----------------------------------------------
+  missing = await gate(session, deliverables)
+  if missing and room(harness.WRAP_UP_SEC, 60):
+    note = "\n".join("- " + path + " is " + problem for path, problem in missing)
+    await session.log("gate: " + note)
+    work.append({
+        "role": "user",
+        "content": (
+            "The required deliverables are not all on disk:\n" + note
+            + "\n\nCreate or repair each one now at the exact path in the"
+            " format the task asks for, then reply with your summary."
+        ),
+    })
+    summary = await engine.step(
+        work, engine.tools(), harness.WRAP_UP_SEC, final=True
+    ) or summary
+
+  await session.log(
+      "done: calls=" + str(engine.calls) + " tools=" + str(engine.tool_calls)
+      + " in=" + str(engine.input_tokens) + " out=" + str(engine.output_tokens)
+  )
   return summary or session.final_message
 
 
