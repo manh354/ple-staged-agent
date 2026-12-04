@@ -53,6 +53,22 @@ WRAP_UP = {
     "role": "user",
     "content": "Time is almost up. Stop and reply with your summary.",
 }
+# Compute ceiling for the whole task, in model calls and in tokens (input plus
+# output). 0 disables a ceiling. These are the knobs behind the score-versus-cost
+# curve: lower them and the agent wraps up earlier.
+# 200 calls is roughly the ceiling a 6-hour task can spend productively; it also
+# stops a model that loops on the same failing tool call from burning the whole
+# budget, since the agent then wraps up and sends what it has.
+MAX_CALLS = int(os.environ.get("PLE_MAX_CALLS", "200"))
+MAX_TOKENS = int(os.environ.get("PLE_MAX_TOKENS", "0"))
+BUDGET_UP = {
+    "role": "user",
+    "content": (
+        "The compute budget for this task is spent. Stop investigating, finish"
+        " the deliverable you are working on with what you have, and reply with"
+        " your summary."
+    ),
+}
 # Tool names must satisfy ^[a-zA-Z0-9_-]{1,64}$ for OpenAI-style endpoints.
 NAME_OK = re.compile(r"[^a-zA-Z0-9_-]")
 # Above this many MCP tools the catalog is exposed through one generic tool plus
@@ -202,6 +218,9 @@ class Engine:
     self.mcp_generic = False
     self.calls = 0
     self.tool_calls = 0
+    # Consecutive tool calls this role is not allowed to make. A model that keeps
+    # asking for a tool it does not have would otherwise spend the whole budget.
+    self.refused = 0
     self.input_tokens = 0
     self.output_tokens = 0
 
@@ -368,6 +387,7 @@ class Engine:
     """
     name = fn["name"]
     if allowed is not None and name not in allowed:
+      self.refused += 1
       return (
           f"error: the tool {name} is not available to you in this step; you may"
           f" use {sorted(allowed)}"
@@ -519,9 +539,13 @@ class Engine:
     nudges, head, waits = 0, "", iter(RETRY_WAITS)
     while True:
       left = self.session.time_left()
-      wrap_up = left is not None and left < until
-      if wrap_up and messages[-1:] != [WRAP_UP]:
-        messages.append(dict(WRAP_UP))
+      spent = (
+          (MAX_CALLS and self.calls >= MAX_CALLS)
+          or (MAX_TOKENS and self.input_tokens + self.output_tokens >= MAX_TOKENS)
+      )
+      wrap_up = (left is not None and left < until) or bool(spent)
+      if wrap_up and messages[-1:] != [BUDGET_UP if spent else WRAP_UP]:
+        messages.append(dict(BUDGET_UP if spent else WRAP_UP))
       if left is None:
         timeout = None
       elif wrap_up:
@@ -587,6 +611,7 @@ class Engine:
       nudges, head = 0, ""
       messages.append(turn)
       allowed = {spec["function"]["name"] for spec in tools}
+      before = self.refused
       for call in turn["tool_calls"]:
         await self.session.log(
             f"{call['function']['name']} {call['function']['arguments'][:160]}"
@@ -595,6 +620,16 @@ class Engine:
         messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": content}
         )
+      if self.refused > before:
+        # Three turns in a row of nothing but refusals means this role cannot do
+        # what it is trying to do; end the step instead of spending the budget.
+        refusals = getattr(self, "refusal_turns", 0) + 1
+        self.refusal_turns = refusals
+        if refusals >= 3:
+          await self.session.log("step stopped: the model keeps asking for tools it does not have")
+          return head
+      else:
+        self.refusal_turns = 0
       if left is not None:
         messages[-1]["content"] += (
             f"\n[{int((self.session.time_left() - until) // 60)} minutes left"
