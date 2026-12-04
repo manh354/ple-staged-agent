@@ -114,6 +114,13 @@ NAMED_FILE = re.compile(
     r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9_.-]{0,80}"
     r"\.(?:zip|xlsx|docx|pptx|pdf|ifc|dxf|csv|json|md|txt|py|html|xml|ya?ml))\b"
 )
+# A literal the instruction fixes: sheet names, column headers, layer names and
+# file names all appear backticked in these tasks.
+LITERAL = re.compile(r"`([^`\n]{1,80})`")
+# A literal that names a file rather than a schema entry: every deliverable and
+# input file in these tasks has an extension, and a column header never does.
+PATHLIKE = re.compile(r"\.(?:zip|xlsx|docx|pptx|pdf|ifc|dxf|csv|json|md|txt|py|html|xml|ya?ml|png|jpg|toml)$", re.I)
+
 # Roots searched when a deliverable is named without a path.
 SEARCH_ROOTS = ("/filesystem", "/app/output", "/app/files", "/app/tools/.apps_data", ".")
 
@@ -181,6 +188,39 @@ async def recon(engine, session):
   digest = result.get("output") or ""
   await session.log(f"recon: {len(digest)} bytes of environment output")
   return harness.clip(digest)
+
+
+def parse_contract(instruction, deliverables, names):
+  """Collects the literal names the instruction fixes, per deliverable.
+
+  The tasks state their interface in backticks: the file to write, the sheets
+  inside it, the column headers each sheet carries, the DXF layers. Handing that
+  list back verbatim costs a few hundred tokens and removes the most common way
+  a good answer scores nothing - a schema name that is nearly right.
+
+  Args:
+    instruction: The verbatim task text.
+    deliverables: Absolute deliverable paths.
+    names: Deliverable file names without a path.
+
+  Returns:
+    The identifier-like literals the task states, in the order they appear.
+  """
+  seen = []
+  for match in LITERAL.finditer(instruction):
+    token = match.group(1).strip()
+    if not token or len(token) > 40 or token in seen:
+      continue
+    if any(c in token for c in " \t/\\"):
+      continue
+    if PATHLIKE.search(token) or len(token) < 2:
+      continue
+    if token.strip("-_.0123456789") == "" or token.startswith('"'):
+      continue
+    seen.append(token)
+    if len(seen) >= 120:
+      break
+  return seen
 
 
 def parse_named_files(instruction, deliverables):
@@ -349,8 +389,10 @@ async def solve(session):
   instruction = session.instruction
   deliverables = parse_deliverables(instruction)
   names = parse_named_files(instruction, deliverables)
+  contract = parse_contract(instruction, deliverables, names)
   await session.log(
       "deliverables: " + json.dumps(deliverables) + " named: " + json.dumps(names)
+      + " literals: " + str(len(contract))
   )
   await engine.connect_mcp()
   digest = await recon(engine, session)
@@ -366,6 +408,9 @@ async def solve(session):
       + "\n\n# Deliverable paths extracted from the task\n" + named
       + "\n\n# Deliverable file names the task fixes\n"
       + ("\n".join("- " + n for n in names) or "- none")
+      + "\n\n# Literal names the task fixes (sheet names, column headers, layers,"
+      " file names - use them exactly, in this order)\n"
+      + (", ".join(contract) or "- none in backticks; read the task for the exact names")
       + "\n\n# Environment probe (bash starts in " + session.workdir + ")\n"
       + digest
       + "\n\n# Task MCP servers\n" + servers + "\n"
