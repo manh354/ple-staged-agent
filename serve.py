@@ -49,7 +49,13 @@ files you need with your tools, but do not create or change any file.
 Reply with a plan, not prose: for each deliverable, its exact path and format, what it must contain (every section, \
 table, column or field the task names), which source files supply each number, the engineering method and code \
 clauses to apply, and the check that proves it is right. Then list the units, code references, and constants that are \
-easy to get wrong here. Order the work so the highest-scoring deliverable is finished first."""
+easy to get wrong here. Order the work so the highest-scoring deliverable is finished first.
+
+End the plan with a section headed REQUIREMENTS listing R1, R2, ... one line each, for every distinct thing the task \
+asks the engineer to state, decide, compute, produce, record in an application, or send: one requirement per line, \
+phrased as a checkable claim ("states that ...", "records ... in ...", "the file is named ..."). Include the wording \
+the task fixes (names, addressees, dates, sheet names, column headers, layer names). These lines are the scoring \
+checklist later stages audit, so do not merge two requirements into one line and do not leave any out."""
 
 BUILDER = """You are an expert engineer completing a task in a Linux container with no internet access. Your tools act \
 inside it, and bash starts in {workdir}. A plan is provided; follow it, and correct it where the files show it is \
@@ -64,9 +70,12 @@ you perfect another.
 - When the task serves applications over MCP (documents, spreadsheets, email, CAD), the actions taken inside those \
 applications are graded: record the documents, send the emails, open the work packages the task asks for.
 - Reopen every deliverable with the right library to confirm it parses and holds the values you wrote.
+- Work through the plan's REQUIREMENTS list explicitly. Each one must be answered in the deliverable where the task \
+asks for it, in the task's own words and fixed names, not implied. A requirement you satisfy but never state earns \
+little or nothing when the deliverable is read against a checklist.
 
-When the work is complete, reply without calling a tool: a short summary of each deliverable, its path, and the key \
-results, numbers and conclusions a reviewer should check."""
+When the work is complete, reply without calling a tool: a short summary of each deliverable, its path, the key \
+results a reviewer should check, and one line per requirement saying where it is answered."""
 
 VERIFIER = """You are a reviewing engineer auditing another engineer's deliverables in a Linux container. You get the \
 task, the deliverables extracted from it, the plan, and the engineer's summary. bash starts in {workdir}.
@@ -76,15 +85,31 @@ Open every deliverable with your tools and check it against the task itself:
 - Does it contain every section, table, column, field, or drawing the task asks for?
 - Recompute at least the headline numbers independently from the source files.
 - For application tasks, check that the records the task asks for were actually created in the application.
+- If the deliverable is a document, render or extract its text (soffice, pdftotext, python-docx, openpyxl) and read \
+what a reviewer would see. A value that exists in the file but reads as a different number, a truncated table, or a \
+missing addressee is a gap.
+- Go through the plan's REQUIREMENTS list one line at a time and decide, for each, whether the deliverable states it \
+in the task's own terms.
 
 Do not create or change any file. Reply with the single word PASS if everything holds. Otherwise reply with a \
-numbered list of concrete gaps, each naming the file, the missing or wrong content, and the fix."""
+numbered list of concrete gaps, each naming the file, the missing or wrong content, and the fix. Name every \
+unanswered requirement by its R number."""
 
 # Files whose existence and shape the deterministic gate checks.
 DELIVERABLE = re.compile(
     r"(?<![\w./-])/[A-Za-z0-9_][A-Za-z0-9_./-]{2,200}"
     r"\.(?:zip|xlsx|docx|pptx|pdf|ifc|dxf|csv|json|md|txt|py|html|xml|ya?ml)\b"
 )
+
+# Deliverable files the instruction only names (no absolute path). Task text often
+# fixes the exact file name a document must be saved under, and a document under a
+# different name reads as missing.
+NAMED_FILE = re.compile(
+    r"(?<![\w./-])([A-Za-z0-9][A-Za-z0-9_.-]{0,80}"
+    r"\.(?:zip|xlsx|docx|pptx|pdf|ifc|dxf|csv|json|md|txt|py|html|xml|ya?ml))\b"
+)
+# Roots searched when a deliverable is named without a path.
+SEARCH_ROOTS = ("/filesystem", "/app/output", "/app/files", "/app/tools/.apps_data", ".")
 
 # Environment probe: no model call, so the first prompt already knows the box.
 PROBE = r"""
@@ -152,7 +177,30 @@ async def recon(engine, session):
   return harness.clip(digest)
 
 
-async def gate(session, deliverables):
+def parse_named_files(instruction, deliverables):
+  """Extracts deliverable file names that the instruction does not path-qualify.
+
+  Args:
+    instruction: The verbatim task text.
+    deliverables: Absolute paths already parsed from it.
+
+  Returns:
+    A list of bare file names, excluding any whose basename is already one of
+    the absolute deliverables.
+  """
+  known = {p.rsplit("/", 1)[-1] for p in deliverables}
+  found = []
+  for match in NAMED_FILE.finditer(instruction):
+    name = match.group(1).strip().rstrip(".,")
+    if "/" in name or name in known or name in found:
+      continue
+    # A name that is only a heading word such as "task.md" is still worth one
+    # existence check: it costs a single find.
+    found.append(name)
+  return found
+
+
+async def gate(session, deliverables, names):
   """Checks each deliverable exists and is not empty.
 
   Args:
@@ -162,20 +210,37 @@ async def gate(session, deliverables):
   Returns:
     A list of (path, problem) pairs; empty when every path is present.
   """
-  if not deliverables:
-    return []
-  quoted = " ".join("'" + p + "'" for p in deliverables)
-  script = (
-      'for f in ' + quoted + '; do if [ ! -e "$f" ]; then echo "MISSING $f";'
-      ' elif [ ! -s "$f" ]; then echo "EMPTY $f";'
-      ' else echo "OK $(stat -c %s "$f") $f"; fi; done'
-  )
-  result = await session.exec(script, timeout_sec=60)
   problems = []
-  for line in (result.get("output") or "").splitlines():
-    parts = line.split(" ", 2)
-    if parts and parts[0] in ("MISSING", "EMPTY"):
-      problems.append((parts[-1], parts[0].lower()))
+  if deliverables:
+    quoted = " ".join("'" + path + "'" for path in deliverables)
+    script = (
+        'for f in ' + quoted + '; do if [ ! -e "$f" ]; then echo "MISSING $f";'
+        ' elif [ ! -s "$f" ]; then echo "EMPTY $f";'
+        ' else echo "OK $(stat -c %s "$f") $f"; fi; done'
+    )
+    result = await session.exec(script, timeout_sec=60)
+    for line in (result.get("output") or "").splitlines():
+      parts = line.split(" ", 2)
+      if parts and parts[0] in ("MISSING", "EMPTY"):
+        problems.append((parts[-1], parts[0].lower()))
+  if names:
+    # A named deliverable may live anywhere the task pointed at, so search the
+    # roots a deliverable can plausibly be written under.
+    quoted = " ".join("'" + name + "'" for name in names)
+    script = (
+        'for n in ' + quoted + '; do'
+        ' hit=$(find ' + " ".join(SEARCH_ROOTS) + ' -type f -name "$n" 2>/dev/null'
+        ' | head -1);'
+        ' if [ -z "$hit" ]; then echo "MISSING $n";'
+        ' elif [ ! -s "$hit" ]; then echo "EMPTY $n ($hit)";'
+        ' else echo "OK $n at $hit"; fi; done'
+    )
+    result = await session.exec(script, timeout_sec=90)
+    for line in (result.get("output") or "").splitlines():
+      if line.startswith("MISSING "):
+        problems.append((line[8:], "missing by name"))
+      elif line.startswith("EMPTY "):
+        problems.append((line[6:], "empty by name"))
   return problems
 
 
@@ -218,7 +283,10 @@ async def solve(session):
 
   instruction = session.instruction
   deliverables = parse_deliverables(instruction)
-  await session.log("deliverables: " + json.dumps(deliverables))
+  names = parse_named_files(instruction, deliverables)
+  await session.log(
+      "deliverables: " + json.dumps(deliverables) + " named: " + json.dumps(names)
+  )
   await engine.connect_mcp()
   digest = await recon(engine, session)
 
@@ -231,6 +299,8 @@ async def solve(session):
   brief = (
       "# Task\n" + instruction
       + "\n\n# Deliverable paths extracted from the task\n" + named
+      + "\n\n# Deliverable file names the task fixes\n"
+      + ("\n".join("- " + n for n in names) or "- none")
       + "\n\n# Environment probe (bash starts in " + session.workdir + ")\n"
       + digest
       + "\n\n# Task MCP servers\n" + servers + "\n"
@@ -291,7 +361,7 @@ async def solve(session):
     ) or summary
 
   # ---- DETERMINISTIC GATE ----------------------------------------------
-  missing = await gate(session, deliverables)
+  missing = await gate(session, deliverables, names)
   if missing and room(harness.WRAP_UP_SEC, 60):
     note = "\n".join("- " + path + " is " + problem for path, problem in missing)
     await session.log("gate: " + note)
