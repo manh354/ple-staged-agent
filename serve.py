@@ -70,6 +70,9 @@ you perfect another.
 - When the task serves applications over MCP (documents, spreadsheets, email, CAD), the actions taken inside those \
 applications are graded: record the documents, send the emails, open the work packages the task asks for.
 - Reopen every deliverable with the right library to confirm it parses and holds the values you wrote.
+- If a deliverable is an archive, build it from a staging folder with the exact internal layout the task names \
+(root-level names, sheet names, column headers, layer names), then list its contents to confirm.
+- Keep the exact file name the task fixes. A document saved under a different name reads as missing.
 - Work through the plan's REQUIREMENTS list explicitly. Each one must be answered in the deliverable where the task \
 asks for it, in the task's own words and fixed names, not implied. A requirement you satisfy but never state earns \
 little or nothing when the deliverable is read against a checklist.
