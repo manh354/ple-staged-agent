@@ -484,16 +484,32 @@ class Engine:
         and isinstance(m.get("content"), str)
         and len(m["content"]) > 2 * CUT_KEEP
     ]
-    if not long:
-      return False
-    cut = long[: max(1, len(long) // 2)]
-    for n in cut:
-      messages[n]["content"] = (
-          messages[n]["content"][:CUT_KEEP]
-          + "\n[... cut to save context; run the tool again if needed]"
-      )
-    await self.session.log(f"context full: cut {len(cut)} old tool results")
-    return True
+    if long:
+      cut = long[: max(1, len(long) // 2)]
+      for n in cut:
+        messages[n]["content"] = (
+            messages[n]["content"][:CUT_KEEP]
+            + "\n[... cut to save context; run the tool again if needed]"
+        )
+      await self.session.log(f"context full: cut {len(cut)} old tool results")
+      return True
+    # Nothing left to trim: drop the middle of the conversation but keep the
+    # system prompt, the task, and the most recent turns, so the run continues
+    # from the state on disk instead of failing outright.
+    if len(messages) > 10:
+      keep = messages[:2] + [{
+          "role": "user",
+          "content": (
+              "[Earlier turns were dropped because the context was full."
+              " Continue from the files on disk: list the deliverables, check"
+              " them, and finish.]"
+          ),
+      }] + messages[-6:]
+      dropped = len(messages) - 8
+      messages[:] = keep
+      await self.session.log(f"context full: dropped {dropped} middle turns")
+      return True
+    return False
 
   async def recover(self, messages, exc, waits, until):
     """Decides whether to retry a failed model call.

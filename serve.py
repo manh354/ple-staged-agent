@@ -250,6 +250,35 @@ async def gate(session, deliverables, names):
   return problems
 
 
+async def safe_step(engine, messages, tools, until, final=False):
+  """Runs one model step, surviving a model error instead of ending the task.
+
+  A provider can reject a request for reasons the harness cannot fix (an
+  unsupported parameter, a context window that cannot be trimmed far enough, a
+  model that refuses). Losing the stage is recoverable; losing the task is not,
+  because the deliverables on disk and the final summary are what get graded.
+
+  Args:
+    engine: The task engine.
+    messages: The stage's conversation.
+    tools: Tool definitions for the stage.
+    until: Remaining task seconds at which the stage wraps up.
+    final: Whether to keep session.final_message updated.
+
+  Returns:
+    The stage's answer, or an empty string when the stage failed.
+  """
+  try:
+    return await engine.step(messages, tools, until, final)
+  except taskbridge.Cancelled:
+    raise
+  except Exception as exc:  # pylint: disable=broad-exception-caught
+    await engine.session.log(
+        f"stage failed and was skipped: {type(exc).__name__}: {str(exc)[:300]}"
+    )
+    return ""
+
+
 async def inventory(session, deliverables, names):
   """Lists the deliverables on disk with their sizes, for the final message.
 
@@ -345,7 +374,8 @@ async def solve(session):
   # ---- PLAN -------------------------------------------------------------
   plan = ""
   if os.environ.get("PLE_NO_PLAN") != "1":
-    plan = await engine.step(
+    plan = await safe_step(
+        engine,
         harness.conversation(PLANNER, session, brief),
         engine.tools(read_only=True),
         until(0.88),
@@ -359,8 +389,8 @@ async def solve(session):
       session,
       brief + ("\n\n# Plan from the planning engineer\n" + plan if plan else ""),
   )
-  summary = await engine.step(
-      work, engine.tools(), until(0.22 if verifying else 0.03), final=True
+  summary = await safe_step(
+      engine, work, engine.tools(), until(0.22 if verifying else 0.03), final=True
   )
 
   # ---- VERIFY AND REPAIR -----------------------------------------------
@@ -374,7 +404,8 @@ async def solve(session):
         + "\n# The plan\n" + plan
         + "\n\n# The engineer's summary\n" + summary
     )
-    verdict = await engine.step(
+    verdict = await safe_step(
+        engine,
         harness.conversation(VERIFIER, session, review),
         engine.tools(read_only=True),
         until(0.10),
@@ -392,8 +423,8 @@ async def solve(session):
             " with your updated summary."
         ),
     })
-    summary = await engine.step(
-        work, engine.tools(), until(0.06), final=True
+    summary = await safe_step(
+        engine, work, engine.tools(), until(0.06), final=True
     ) or summary
 
   # ---- DETERMINISTIC GATE ----------------------------------------------
@@ -412,8 +443,8 @@ async def solve(session):
             " format the task asks for, then reply with your summary."
         ),
     })
-    summary = await engine.step(
-        work, engine.tools(), harness.WRAP_UP_SEC, final=True
+    summary = await safe_step(
+        engine, work, engine.tools(), harness.WRAP_UP_SEC, final=True
     ) or summary
 
   # ---- FINAL MESSAGE ----------------------------------------------------
