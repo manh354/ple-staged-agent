@@ -70,6 +70,10 @@ you perfect another.
 - When the task serves applications over MCP (documents, spreadsheets, email, CAD), the actions taken inside those \
 applications are graded: record the documents, send the emails, open the work packages the task asks for.
 - Reopen every deliverable with the right library to confirm it parses and holds the values you wrote.
+- If the deliverable is a program, run it end to end into a scratch output path, then open what it produced with the \
+right library. The task grades the artefact your program builds, not the code.
+- The container holds only the libraries the probe listed. Where one the task names is missing, parse the format with \
+the standard library rather than assuming an importer exists.
 - If a deliverable is an archive, build it from a staging folder with the exact internal layout the task names \
 (root-level names, sheet names, column headers, layer names), then list its contents to confirm.
 - These tasks are scored against many independent constraint families, not one mark: breadth beats depth. Get every \
@@ -121,6 +125,18 @@ LITERAL = re.compile(r"`([^`\n]{1,80})`")
 # input file in these tasks has an extension, and a column header never does.
 PATHLIKE = re.compile(r"\.(?:zip|xlsx|docx|pptx|pdf|ifc|dxf|csv|json|md|txt|py|html|xml|ya?ml|png|jpg|toml)$", re.I)
 
+# A deliverable given relative to the workdir, such as output/solution.py.
+RELATIVE = re.compile(
+    r"(?<![\w./-])([A-Za-z0-9_][A-Za-z0-9_./-]{2,120}"
+    r"\.(?:zip|xlsx|docx|pptx|pdf|ifc|dxf|csv|json|md|txt|py|html|xml|ya?ml))\b"
+)
+
+# A deliverable given relative to the workdir, such as output/solution.py.
+RELATIVE = re.compile(
+    r"(?<![\w./-])([A-Za-z0-9_][A-Za-z0-9_./-]{2,120}"
+    r"\.(?:zip|xlsx|docx|pptx|pdf|ifc|dxf|csv|json|md|txt|py|html|xml|ya?ml))\b"
+)
+
 # Roots searched when a deliverable is named without a path.
 SEARCH_ROOTS = ("/filesystem", "/app/output", "/app/files", "/app/tools/.apps_data", ".")
 
@@ -144,10 +160,20 @@ ok = [m for m in mods if importlib.util.find_spec(m)]
 print("available:", " ".join(ok))
 print("missing:  ", " ".join(m for m in mods if m not in ok))
 PY
+python3 - <<'PY' 2>&1
+import pkgutil
+mods = sorted({m.name for m in pkgutil.iter_modules() if not m.name.startswith("_")})
+print("importable modules:", len(mods))
+print(" ".join(mods[:160]))
+PY
 echo "== binaries =="
-for b in soffice libreoffice pdftotext pdfinfo qpdf convert mutool 7z zip unzip jq sqlite3 node; do
+for b in soffice libreoffice pdftotext pdfinfo qpdf convert mutool 7z zip unzip jq sqlite3 node pip pip3 gs pandoc; do
   command -v 2>/dev/null >/dev/null && true; command -v "$b" >/dev/null 2>&1 && printf '%s ' "$b"
 done; echo
+echo "== task readme =="
+for f in task.md README.md brief.md; do
+  [ -f "$f" ] && echo "found $f ($(wc -c < "$f") bytes)"
+done
 echo "== task dirs =="
 for d in /app /app/files /app/output /filesystem /filesystem/output /app/tools /app/tools/.apps_data /mnt/data /data; do
   if [ -d "$d" ]; then echo "$d: $(ls -A "$d" 2>/dev/null | head -5 | tr '\n' ' ')"; fi
@@ -184,7 +210,11 @@ async def recon(engine, session):
   """
   if os.environ.get("PLE_NO_PROBE") == "1":
     return "(probe disabled)"
-  result = await session.exec(PROBE.format(workdir=session.workdir), timeout_sec=180)
+  # Not str.format: the probe contains Python set comprehensions, and a brace in
+  # it must stay a brace.
+  result = await session.exec(
+      PROBE.replace("{workdir}", session.workdir), timeout_sec=180
+  )
   digest = result.get("output") or ""
   await session.log(f"recon: {len(digest)} bytes of environment output")
   return harness.clip(digest)
@@ -243,6 +273,14 @@ def parse_named_files(instruction, deliverables):
     # A name that is only a heading word such as "task.md" is still worth one
     # existence check: it costs a single find.
     found.append(name)
+  # Paths written relative to the workdir, such as output/solution.py.
+  for match in RELATIVE.finditer(instruction):
+    rel = match.group(1).strip().rstrip(".,")
+    if rel.startswith("/") or rel in known or rel in found:
+      continue
+    if rel.rsplit("/", 1)[-1] in known:
+      continue
+    found.append(rel)
   return found
 
 
@@ -256,19 +294,31 @@ async def gate(session, deliverables, names):
   Returns:
     A list of (path, problem) pairs; empty when every path is present.
   """
-  problems = []
-  if deliverables:
-    quoted = " ".join("'" + path + "'" for path in deliverables)
+  problems, found = [], 0
+  # Paths relative to the workdir and absolute paths are both tested directly;
+  # a bare name is searched for under the roots a deliverable can land in.
+  direct = [path for path in deliverables if path.startswith("/")]
+  direct += [path for path in names if "/" in path]
+  if direct:
+    quoted = " ".join("'" + path + "'" for path in direct)
     script = (
-        'for f in ' + quoted + '; do if [ ! -e "$f" ]; then echo "MISSING $f";'
-        ' elif [ ! -s "$f" ]; then echo "EMPTY $f";'
-        ' else echo "OK $(stat -c %s "$f") $f"; fi; done'
+        'for f in ' + quoted + '; do '
+        'case "$f" in /*) p="$f";; *) p="' + session.workdir + '/$f";; esac; '
+        'if [ ! -e "$p" ]; then echo "MISSING $f"; '
+        'elif [ ! -s "$p" ]; then echo "EMPTY $f"; '
+        'else echo "OK $f"; fi; done'
     )
     result = await session.exec(script, timeout_sec=60)
     for line in (result.get("output") or "").splitlines():
       parts = line.split(" ", 2)
       if parts and parts[0] in ("MISSING", "EMPTY"):
-        problems.append((parts[-1], parts[0].lower()))
+        kind = parts[0].lower()
+        if not parts[-1].startswith("/"):
+          kind += " (relative)"
+        problems.append((parts[-1], kind))
+      elif parts and parts[0] == "OK":
+        found += 1
+  names = [name for name in names if "/" not in name]
   if names:
     # A named deliverable may live anywhere the task pointed at, so search the
     # roots a deliverable can plausibly be written under.
@@ -287,7 +337,9 @@ async def gate(session, deliverables, names):
         problems.append((line[8:], "missing by name"))
       elif line.startswith("EMPTY "):
         problems.append((line[6:], "empty by name"))
-  return problems
+      elif line.startswith("OK "):
+        found += 1
+  return problems, found
 
 
 async def safe_step(engine, messages, tools, until, final=False):
@@ -473,13 +525,21 @@ async def solve(session):
     ) or summary
 
   # ---- DETERMINISTIC GATE ----------------------------------------------
-  missing = await gate(session, deliverables, names)
+  missing, found = await gate(session, deliverables, names)
   if missing:
     await session.log(
-        "gate: " + "; ".join(path + " " + problem for path, problem in missing)
+        "gate: " + str(found) + " present; " + "; ".join(
+            path + " " + problem for path, problem in missing
+        )
     )
-  if missing and room(harness.WRAP_UP_SEC, 60):
-    note = "\n".join("- " + path + " is " + problem for path, problem in missing)
+  # A path the instruction merely mentions in passing must not trigger a repair
+  # round when the real deliverable was produced; a relative path is gated only
+  # when nothing at all turned up.
+  critical = [m for m in missing if not m[1].endswith("(relative)")]
+  if not critical and not found:
+    critical = missing
+  if critical and room(harness.WRAP_UP_SEC, 60):
+    note = "\n".join("- " + path + " is " + problem for path, problem in critical)
     work.append({
         "role": "user",
         "content": (
