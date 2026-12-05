@@ -221,6 +221,9 @@ class Engine:
     # Consecutive tool calls this role is not allowed to make. A model that keeps
     # asking for a tool it does not have would otherwise spend the whole budget.
     self.refused = 0
+    # Calls spent in the current stage, so one stage cannot eat the whole task
+    # budget before the stage that writes the deliverable runs.
+    self.stage_calls = 0
     self.input_tokens = 0
     self.output_tokens = 0
 
@@ -540,7 +543,11 @@ class Engine:
     await asyncio.sleep(wait)
     return True
 
-  async def step(self, messages, tools, until, final=False):
+  def start_stage(self):
+    """Resets the per-stage call counter before a stage begins."""
+    self.stage_calls = 0
+
+  async def step(self, messages, tools, until, final=False, max_calls=0):
     """Runs one role's tool-calling loop until the model answers without a call.
 
     Args:
@@ -558,6 +565,7 @@ class Engine:
       spent = (
           (MAX_CALLS and self.calls >= MAX_CALLS)
           or (MAX_TOKENS and self.input_tokens + self.output_tokens >= MAX_TOKENS)
+          or (max_calls and self.stage_calls >= max_calls)
       )
       wrap_up = (left is not None and left < until) or bool(spent)
       if wrap_up and messages[-1:] != [BUDGET_UP if spent else WRAP_UP]:
@@ -570,6 +578,7 @@ class Engine:
         timeout = left - until
       try:
         self.calls += 1
+        self.stage_calls += 1
         reply = await asyncio.wait_for(
             self.client.chat.completions.create(
                 model=MODEL,

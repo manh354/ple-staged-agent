@@ -342,7 +342,7 @@ async def gate(session, deliverables, names):
   return problems, found
 
 
-async def safe_step(engine, messages, tools, until, final=False):
+async def safe_step(engine, messages, tools, until, final=False, max_calls=0):
   """Runs one model step, surviving a model error instead of ending the task.
 
   A provider can reject a request for reasons the harness cannot fix (an
@@ -356,12 +356,14 @@ async def safe_step(engine, messages, tools, until, final=False):
     tools: Tool definitions for the stage.
     until: Remaining task seconds at which the stage wraps up.
     final: Whether to keep session.final_message updated.
+    max_calls: Model calls this stage may spend, 0 for no stage cap.
 
   Returns:
     The stage's answer, or an empty string when the stage failed.
   """
+  engine.start_stage()
   try:
-    return await engine.step(messages, tools, until, final)
+    return await engine.step(messages, tools, until, final, max_calls)
   except taskbridge.Cancelled:
     raise
   except Exception as exc:  # pylint: disable=broad-exception-caught
@@ -369,6 +371,44 @@ async def safe_step(engine, messages, tools, until, final=False):
         f"stage failed and was skipped: {type(exc).__name__}: {str(exc)[:300]}"
     )
     return ""
+
+
+async def stamps(session, deliverables, names):
+  """Records size and mtime of deliverables that already exist before the run.
+
+  Some tasks ship a stub at the deliverable path that raises SystemExit. A file
+  that still carries its initial stamp at the end was never authored, so it must
+  not read as delivered.
+
+  Args:
+    session: Active taskbridge.Session.
+    deliverables: Absolute deliverable paths.
+    names: Deliverable paths and names from the instruction.
+
+  Returns:
+    A dict of workdir-relative path to its "size mtime" stamp.
+  """
+  direct = [path for path in deliverables if path.startswith("/")]
+  direct += [path for path in names if "/" in path]
+  direct += ["/" + name for name in names if "/" not in name]
+  if not direct:
+    return {}
+  quoted = " ".join("'" + path + "'" for path in direct)
+  script = (
+      'for f in ' + quoted + '; do '
+      'case "$f" in /*) p="$f";; *) p="' + session.workdir + '/$f";; esac; '
+      'if [ -e "$p" ]; then echo "$f $(stat -c "%s %Y" "$p")"; fi; done'
+  )
+  try:
+    result = await session.exec(script, timeout_sec=60)
+  except Exception:  # pylint: disable=broad-exception-caught
+    return {}
+  found = {}
+  for line in (result.get("output") or "").splitlines():
+    parts = line.split(" ")
+    if len(parts) == 3:
+      found[parts[0]] = parts[1] + " " + parts[2]
+  return found
 
 
 async def inventory(session, deliverables, names):
@@ -383,9 +423,15 @@ async def inventory(session, deliverables, names):
     One line per deliverable found, or an empty string.
   """
   parts = []
-  if deliverables:
-    parts.append('for f in ' + " ".join("'" + path + "'" for path in deliverables) + '; do [ -s "$f" ] && echo "$(stat -c %s "$f") bytes  $f"; done')
-  for name in names:
+  direct = [path for path in deliverables if path.startswith("/")]
+  direct += [path for path in names if "/" in path]
+  if direct:
+    parts.append(
+        'for f in ' + " ".join("'" + path + "'" for path in direct) + '; do '
+        'case "$f" in /*) p="$f";; *) p="' + session.workdir + '/$f";; esac; '
+        '[ -s "$p" ] && echo "$(stat -c %s "$p") bytes  $p"; done'
+    )
+  for name in [n for n in names if "/" not in n]:
     parts.append(
         'find ' + " ".join(SEARCH_ROOTS) + ' -type f -name "' + name + '" -size +0'
         ' 2>/dev/null | head -1 | while read -r hit; do echo "$(stat -c %s "$hit")'
@@ -438,6 +484,12 @@ async def solve(session):
     left = session.time_left()
     return left is None or left - wrap_up >= need
 
+  # One stage must not consume the task's whole call budget: planning that eats
+  # it leaves nothing to write the deliverable with.
+  cap = int(os.environ.get("PLE_MAX_CALLS", "0"))
+  plan_cap = max(6, int(cap * 0.18)) if cap else 0
+  check_cap = max(4, int(cap * 0.12)) if cap else 0
+
   instruction = session.instruction
   deliverables = parse_deliverables(instruction)
   names = parse_named_files(instruction, deliverables)
@@ -448,6 +500,7 @@ async def solve(session):
   )
   await engine.connect_mcp()
   digest = await recon(engine, session)
+  initial = await stamps(session, deliverables, names)
 
   named = "\n".join("- " + p for p in deliverables) or (
       "- no path is named literally; infer each one from the task"
@@ -476,6 +529,7 @@ async def solve(session):
         harness.conversation(PLANNER, session, brief),
         engine.tools(read_only=True),
         until(0.88),
+        max_calls=plan_cap,
     )
   await session.log("plan (" + str(len(plan)) + " chars): " + plan[:700])
 
@@ -506,6 +560,7 @@ async def solve(session):
         harness.conversation(VERIFIER, session, review),
         engine.tools(read_only=True),
         until(0.10),
+        max_calls=check_cap,
     )
     await session.log("verifier: " + verdict[:900])
     if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
@@ -525,7 +580,15 @@ async def solve(session):
     ) or summary
 
   # ---- DETERMINISTIC GATE ----------------------------------------------
+  after = await stamps(session, deliverables, names)
   missing, found = await gate(session, deliverables, names)
+  untouched = [path for path, stamp in initial.items() if after.get(path) == stamp]
+  if untouched:
+    # The path exists, but it is the file the task shipped there. A stub that
+    # still raises SystemExit scores zero, so treat it as not delivered.
+    await session.log("gate: untouched from the start: " + ", ".join(untouched))
+    missing += [(path, "still the file the task shipped") for path in untouched if path not in [m[0] for m in missing]]
+    found = max(0, found - len(untouched))
   if missing:
     await session.log(
         "gate: " + str(found) + " present; " + "; ".join(

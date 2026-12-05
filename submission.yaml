@@ -1,10 +1,11 @@
 # Entry configuration. The evaluator injects the model URL and key at run time,
 # so no key appears here or anywhere else in this repository.
 name: ple-staged-agent
-model_api: google-cloud/claude-opus-5-5
+model_api: gemini/gemini-2.5-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   LOG_LEVEL: "info"
+  PLE_MAX_CALLS: "120"

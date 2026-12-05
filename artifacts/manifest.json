@@ -1,0 +1,40 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-04T21:23:45Z",
+  "harness": {
+    "name": "ple-staged-agent",
+    "model_api": "gemini/gemini-2.5-flash",
+    "tree": "10a440fe059ec9a55af9e6ae3908c1d4f37b9671ab137856ace07f3713b7c1be",
+    "files": {
+      ".gitignore": "100644 4fefd97d03e23419e93408aef745001a834c702f",
+      "LICENSE": "100644 261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "README.md": "100644 78f7c9f50350aa2d2efaa8356a47bc52f198e461",
+      "harness.py": "100644 993844e55e2228df56145acbbc55c61166fd1ac6",
+      "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
+      "serve.py": "100644 92790e355b5cefdbfc4fdf9202b2914f94a45ead",
+      "submission.yaml": "100644 25d38d499dd58ef7762e6f03eee13755011beff3",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40",
+      "tests_contract.py": "100755 68a8c23679499e30bd7336bf41fc0ee6cb3438b1",
+      "tests_parsers.py": "100755 b0a7d0cd2b16a31025ef9328bc079f47e19539b3"
+    },
+    "commit": "103888a0d2693612f283610f4932a05431332249",
+    "dirty": true
+  },
+  "tasks": {
+    "wind-diaphragm-shear": {
+      "run": "ple-staged-agent-20261205-041338",
+      "trial": "wind-diaphragm-shear__vVsL77Z",
+      "ended": "ok",
+      "reward": 0.022222,
+      "tree": "10a440fe059ec9a55af9e6ae3908c1d4f37b9671ab137856ace07f3713b7c1be",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "1959e360fdaf19d45a87f4a59d3baad40ec04c0b"
+      },
+      "final_message": "9d09bed2588b4cbdb0291779a82421f19757e568",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
