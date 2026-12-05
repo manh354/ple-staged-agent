@@ -60,6 +60,9 @@ WRAP_UP = {
 # stops a model that loops on the same failing tool call from burning the whole
 # budget, since the agent then wraps up and sends what it has.
 MAX_CALLS = int(os.environ.get("PLE_MAX_CALLS", "200"))
+# Minimum seconds between model calls. A free tier is request-per-minute limited,
+# and a paced run finishes the task instead of spending its budget on 429s.
+MIN_CALL_GAP = float(os.environ.get("PLE_MIN_CALL_GAP", "0"))
 MAX_TOKENS = int(os.environ.get("PLE_MAX_TOKENS", "0"))
 BUDGET_UP = {
     "role": "user",
@@ -224,6 +227,7 @@ class Engine:
     # Calls spent in the current stage, so one stage cannot eat the whole task
     # budget before the stage that writes the deliverable runs.
     self.stage_calls = 0
+    self.last_call = 0.0
     self.input_tokens = 0
     self.output_tokens = 0
 
@@ -577,6 +581,13 @@ class Engine:
       else:
         timeout = left - until
       try:
+        if MIN_CALL_GAP:
+          # Pace the calls: a free tier answers 429 long before it runs out of
+          # work, and a paced run finishes instead of retrying.
+          gap = self.last_call + MIN_CALL_GAP - asyncio.get_running_loop().time()
+          if gap > 0:
+            await asyncio.sleep(gap)
+        self.last_call = asyncio.get_running_loop().time()
         self.calls += 1
         self.stage_calls += 1
         reply = await asyncio.wait_for(
